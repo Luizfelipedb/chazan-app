@@ -191,6 +191,98 @@ async function sbDeletePendencia(id) {
   if (!res.ok) throw new Error("Supabase error: " + res.status);
 }
 
+// ── Avisos na tela (notificações do navegador) ──
+function pendLS(k, v) {
+  try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; }
+}
+function pendAvisosQuem() { return pendLS("pend_avisos_quem") || "todos"; }
+function pendAvisos(itens) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  const quem = pendAvisosQuem();
+  if (quem === "nenhum") return;
+  const chave = "pend_avisados_" + pendHoje();
+  let ja = [];
+  try { ja = JSON.parse(pendLS(chave) || "[]"); } catch (e) { ja = []; }
+  const novos = itens.filter(p => !pendConcluida(p) && ["atrasado", "hoje"].includes(pendStatus(p))
+    && (quem === "todos" || p.responsavel === quem) && !ja.includes(p.id));
+  if (!novos.length) return;
+  const mostrar = (titulo, corpo, tag) => {
+    try {
+      const n = new Notification(titulo, { body: corpo, tag });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch (e) {}
+  };
+  if (novos.length > 3) {
+    const atr = novos.filter(p => pendStatus(p) === "atrasado").length;
+    mostrar("Pendências: " + novos.length + " precisam de atenção",
+      atr + " atrasada(s) e " + (novos.length - atr) + " vencendo hoje. Abra o painel de Pendências.", "pend_resumo");
+  } else {
+    novos.forEach(p => {
+      const t = PEND_TIPOS[p.tipo] || PEND_TIPOS.cadastro;
+      const d = pendDias(p);
+      mostrar((pendStatus(p) === "atrasado" ? "Atrasada " + Math.abs(d) + "d: " : "Vence hoje: ") + t.label + " – " + (p.clienteNome || ""),
+        (p.descricao || "") + "\nEtapa: " + t.etapas[p.etapa] + " · " + (p.responsavel || ""), p.id);
+    });
+  }
+  pendLS(chave, JSON.stringify([...ja, ...novos.map(p => p.id)]));
+}
+
+// ── Faixa vermelha de alerta no topo ──
+const PEND_FAIXA_H = 54;
+const PEND_TITULO = document.title;
+function pendAvisarFaixa(itens) { window.dispatchEvent(new CustomEvent("pend-lista", { detail: itens })); }
+function PendFaixa() {
+  const h = React.createElement;
+  const [itens, setItens] = useState(null);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const onLista = e => setItens(e.detail);
+    window.addEventListener("pend-lista", onLista);
+    const t = setInterval(() => tick(x => x + 1), 60000);
+    return () => { window.removeEventListener("pend-lista", onLista); clearInterval(t); };
+  }, []);
+  const quem = pendAvisosQuem();
+  const urgentes = (itens || []).filter(p => !pendConcluida(p) && ["atrasado", "hoje"].includes(pendStatus(p))
+    && quem !== "nenhum" && (quem === "todos" || p.responsavel === quem))
+    .sort((a, b) => pendDias(a) - pendDias(b));
+  const assinatura = urgentes.map(p => p.id + ":" + p.etapa).join(",");
+  let oculto = false;
+  try {
+    const o = JSON.parse(pendLS("pend_faixa_oculta") || "null");
+    oculto = !!o && o.ass === assinatura && Date.now() < o.ate;
+  } catch (e) {}
+  const mostrar = urgentes.length > 0 && !oculto;
+  useEffect(() => {
+    document.documentElement.style.setProperty("--app-h", mostrar ? "calc(100vh - " + PEND_FAIXA_H + "px)" : "100vh");
+    const r = document.getElementById("root");
+    if (r) r.style.marginTop = mostrar ? PEND_FAIXA_H + "px" : "0";
+    document.title = urgentes.length ? "(" + urgentes.length + ") ⚠ Pendências – " + PEND_TITULO : PEND_TITULO;
+  });
+  if (!mostrar) return null;
+  const atr = urgentes.filter(p => pendStatus(p) === "atrasado").length;
+  const hj = urgentes.length - atr;
+  const partes = [];
+  if (atr) partes.push(atr + (atr === 1 ? " PENDÊNCIA ATRASADA" : " PENDÊNCIAS ATRASADAS"));
+  if (hj) partes.push(hj + (hj === 1 ? " VENCE HOJE" : " VENCEM HOJE"));
+  const p0 = urgentes[0];
+  const t0 = PEND_TIPOS[p0.tipo] || PEND_TIPOS.cadastro;
+  const d0 = pendDias(p0);
+  const detalhe = t0.label + " – " + (p0.clienteNome || "") + (d0 < 0 ? " (" + Math.abs(d0) + (Math.abs(d0) === 1 ? " dia)" : " dias)") : " (hoje)")
+    + (urgentes.length > 1 ? " e mais " + (urgentes.length - 1) : "");
+  return h("div", { style: { position: "fixed", top: 0, left: 0, right: 0, height: PEND_FAIXA_H, zIndex: 1000, background: "#dc2626", color: "#fff",
+      display: "flex", alignItems: "center", gap: 14, padding: "0 18px", boxShadow: "0 2px 8px rgba(0,0,0,0.25)", fontFamily: "'Inter', system-ui, sans-serif" } },
+    h("span", { style: { fontSize: 24, animation: "pendPulse 1.2s ease-in-out infinite" } }, "⚠️"),
+    h("div", { style: { flex: 1, minWidth: 0 } },
+      h("div", { style: { fontSize: 16, fontWeight: 800, letterSpacing: "0.02em" } }, partes.join("  ·  ")),
+      h("div", { style: { fontSize: 12, opacity: 0.92, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, detalhe)),
+    h("button", { onClick: () => window.dispatchEvent(new CustomEvent("pend-abrir")),
+      style: { background: "#fff", color: "#dc2626", border: "none", borderRadius: 8, padding: "9px 18px", fontSize: 14, fontWeight: 800, cursor: "pointer", flexShrink: 0 } }, "VER AGORA"),
+    h("button", { title: "Esconder por 1 hora (volta antes se surgir pendência nova)",
+      onClick: () => { pendLS("pend_faixa_oculta", JSON.stringify({ ass: assinatura, ate: Date.now() + 3600000 })); tick(x => x + 1); },
+      style: { background: "rgba(255,255,255,0.18)", color: "#fff", border: "1px solid rgba(255,255,255,0.4)", borderRadius: 8, padding: "8px 11px", fontSize: 13, cursor: "pointer", flexShrink: 0 } }, "✕"),
+    h("style", null, "@keyframes pendPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.25)}}"));
+}
+
 function PainelPendencias({ clientes, onBack }) {
   const h = React.createElement;
   const [itens, setItens] = useState([]);
@@ -203,12 +295,15 @@ function PainelPendencias({ clientes, onBack }) {
   const [notaId, setNotaId] = useState(null);
   const [notaTexto, setNotaTexto] = useState("");
   const [histAberto, setHistAberto] = useState({});
+  const [showAvisos, setShowAvisos] = useState(false);
+  const [avisosQuem, setAvisosQuem] = useState(pendAvisosQuem());
+  const [permissao, setPermissao] = useState("Notification" in window ? Notification.permission : "indisponivel");
   const formRef = useRef(null);
-  formRef.current = form || notaId;
+  formRef.current = form || notaId || showAvisos;
 
   const carregar = () => {
     sbLoadPendencias()
-      .then(ps => { setItens(ps); setErro(""); setCarregando(false); })
+      .then(ps => { setItens(ps); setErro(""); setCarregando(false); pendAvisos(ps); pendAvisarFaixa(ps); })
       .catch(() => { setErro("Não foi possível carregar as pendências do servidor. Verifique a internet e clique em Atualizar."); setCarregando(false); });
   };
   useEffect(() => {
@@ -217,6 +312,7 @@ function PainelPendencias({ clientes, onBack }) {
     return () => clearInterval(t);
   }, []);
 
+  useEffect(() => { if (!carregando) pendAvisarFaixa(itens); }, [itens]);
   const gravar = (item) => {
     setItens(prev => prev.some(x => x.id === item.id) ? prev.map(x => x.id === item.id ? item : x) : [...prev, item]);
     sbSavePendencia(item).then(() => setErro("")).catch(() => setErro("Atenção: a última alteração não foi salva no servidor. Verifique a internet e repita."));
@@ -380,15 +476,30 @@ function PainelPendencias({ clientes, onBack }) {
       campo("Observações", h("textarea", { rows: 2, value: form.obs, onChange: e => setF("obs", e.target.value), style: inp }))
     ), salvarForm, "✓ Salvar");
   }
+  const avisosModal = showAvisos && h("div", { style: { position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 } },
+    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 460, boxShadow: "0 20px 50px rgba(0,0,0,0.25)" } },
+      h("div", { style: { padding: "14px 18px", borderBottom: "1px solid #e2e8f0", fontWeight: 700, fontSize: 15, color: "#1e293b" } }, "🔔 Avisos na tela"),
+      h("div", { style: { padding: 18, fontSize: 13, color: "#475569", lineHeight: 1.5 } },
+        h("p", { style: { marginBottom: 12 } }, "Com o app aberto em alguma aba, o Windows mostra um aviso quando uma pendência vence hoje ou atrasa. Cada pendência avisa uma vez por dia. A verificação é feita a cada 5 minutos."),
+        permissao === "indisponivel" ? h("div", { style: { color: "#dc2626", fontWeight: 600 } }, "Este navegador não permite notificações.")
+        : permissao === "denied" ? h("div", { style: { color: "#dc2626", fontWeight: 600, marginBottom: 12 } }, "As notificações estão bloqueadas para este site. Clique no cadeado ao lado do endereço, em Notificações, escolha Permitir e recarregue a página.")
+        : permissao !== "granted" ? h("button", { style: { ...S.propBtnGreen, width: "100%", padding: "10px 0", marginBottom: 12 }, onClick: () => Notification.requestPermission().then(p => setPermissao(p)) }, "Permitir notificações neste computador")
+        : h("div", { style: { color: "#16a34a", fontWeight: 600, marginBottom: 12 } }, "✓ Notificações permitidas neste computador."),
+        campo("Avisos e faixa vermelha: pendências de", h("select", { value: avisosQuem, onChange: e => { setAvisosQuem(e.target.value); pendLS("pend_avisos_quem", e.target.value); pendAvisarFaixa(itens); }, style: inp },
+          h("option", { value: "todos" }, "Todos"), PEND_RESP.map(r => h("option", { key: r, value: r }, r)), h("option", { value: "nenhum" }, "Ninguém (desligar)"))),
+        permissao === "granted" && h("button", { style: { ...S.propBtnGhost, width: "100%", padding: "9px 0" }, onClick: () => { try { new Notification("Teste de aviso – Pendências", { body: "Os avisos estão funcionando neste computador." }); } catch (e) { alert("Não foi possível mostrar o aviso."); } } }, "Mostrar um aviso de teste")),
+      h("div", { style: { padding: "12px 18px", borderTop: "1px solid #e2e8f0", display: "flex", justifyContent: "flex-end" } },
+        h("button", { style: { ...S.propBtnGreen, flex: "none", padding: "8px 18px" }, onClick: () => { setShowAvisos(false); pendAvisos(itens); } }, "Pronto"))));
   const notaModal = notaId && modal("Adicionar nota ao histórico",
     h("textarea", { rows: 3, autoFocus: true, value: notaTexto, onChange: e => setNotaTexto(e.target.value), placeholder: "Ex.: Liguei para a fábrica, retorno prometido para sexta", style: inp }),
     salvarNota, "✓ Salvar nota");
 
-  return h("div", { style: { display: "flex", flexDirection: "column", height: "100vh", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif" } },
+  return h("div", { style: { display: "flex", flexDirection: "column", height: "var(--app-h, 100vh)", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif" } },
     h("div", { style: { ...S.header, justifyContent: "space-between" } },
       h("button", { onClick: () => onBack(atrasadas.length), style: S.printBack }, "← Voltar"),
       h("span", { style: { color: "#f1f5f9", fontWeight: 700, fontSize: 15 } }, "📋 Pendências"),
       h("div", { style: { display: "flex", gap: 8 } },
+        h("button", { onClick: () => setShowAvisos(true), style: S.printBack }, permissao === "granted" && avisosQuem !== "nenhum" ? "\uD83D\uDD14 Avisos ligados" : "\uD83D\uDD15 Ativar avisos"),
         h("button", { onClick: carregar, style: S.printBack }, "↻ Atualizar"),
         h("button", { onClick: () => novo(["cadastro", "pedido", "agendamento", "assistencia"].includes(aba) ? aba : "pedido"), style: { ...S.printBtn, background: "#16a34a" } }, "+ Nova pendência"))),
     erro && h("div", { style: { background: "#fee2e2", color: "#991b1b", padding: "8px 24px", fontSize: 13, fontWeight: 600 } }, erro),
@@ -414,7 +525,7 @@ function PainelPendencias({ clientes, onBack }) {
       : h(React.Fragment, null,
           h("div", { style: S.dashSectionLabel }, lista.length, " pendência(s)"),
           lista.map(card))),
-    formModal, notaModal);
+    formModal, notaModal, avisosModal);
 }
 
 var App;
@@ -722,6 +833,7 @@ function App() {
     const [showNovoQuant, setShowNovoQuant] = useState(false);
     const [showPendencias, setShowPendencias] = useState(false);
     const [pendAtrasadas, setPendAtrasadas] = useState(0);
+    useEffect(() => { const f = () => setShowPendencias(true); window.addEventListener("pend-abrir", f); return () => window.removeEventListener("pend-abrir", f); }, []);
     const [dashSearch, setDashSearch] = useState("");
     const [driveStatus, setDriveStatus] = useState("");
     const [driveFiles, setDriveFiles] = useState([]);
@@ -730,7 +842,9 @@ function App() {
     const inputRef = useRef(null);
     useEffect(() => {
         sbLoadQuantitativos().then(qs => setQuantitativos(qs)).catch(() => {});
-        sbLoadPendencias().then(ps => setPendAtrasadas(ps.filter(p => pendStatus(p) === "atrasado").length)).catch(() => {});
+        const _pendCheck = () => sbLoadPendencias().then(ps => { setPendAtrasadas(ps.filter(p => pendStatus(p) === "atrasado").length); pendAvisos(ps); pendAvisarFaixa(ps); }).catch(() => {});
+        _pendCheck();
+        setInterval(_pendCheck, 5 * 60 * 1000);
         Promise.all([loadPropostas(), loadCustomClientes(), loadCustomProdutos()]).then(([p, cc, cp]) => {
             // Auto-sync: Supabase é a fonte da verdade no startup
             // Local só adiciona propostas criadas offline que ainda não chegaram ao servidor
@@ -1953,7 +2067,7 @@ Observações? (ou pule)`,
     // ── Backup modal ─────────────────────────────────────────────────────────
     if (showBackup) {
         const json = JSON.stringify(propostas, null, 2);
-        return (React.createElement("div", { style: { display: "flex", flexDirection: "column", height: "100vh", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif" } },
+        return (React.createElement("div", { style: { display: "flex", flexDirection: "column", height: "var(--app-h, 100vh)", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif" } },
             React.createElement("div", { style: { ...S.header, justifyContent: "space-between" } },
                 React.createElement("button", { onClick: () => setShowBackup(false), style: S.printBack }, "\u2190 Voltar"),
                 React.createElement("span", { style: { color: "#1e293b", fontSize: 14, fontWeight: 600 } },
@@ -2961,7 +3075,7 @@ function GerenciarProdutos({ industrias, customProdutos, seedProdutos, onBack, o
         if (counter) counter.textContent = vis + " / " + todos.length + " produtos";
     };
 
-    const pgStyle = { display: "flex", flexDirection: "column", height: "100vh", background: "#f0f2f5", overflow: "hidden" };
+    const pgStyle = { display: "flex", flexDirection: "column", height: "var(--app-h, 100vh)", background: "#f0f2f5", overflow: "hidden" };
     const inp = { width: "100%", padding: "9px 12px", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 8, color: "#1e293b", fontSize: 13, outline: "none", boxSizing: "border-box" };
     const lbl = { display: "block", color: "#64748b", fontSize: 11, fontWeight: 600, marginBottom: 3, textTransform: "uppercase", letterSpacing: "0.04em" };
     const campos = [
@@ -3029,9 +3143,9 @@ function GerenciarProdutos({ industrias, customProdutos, seedProdutos, onBack, o
 // ── Styles ────────────────────────────────────────────────────────────────────
 // ── Styles ───────────────────────────────────────────────────────────────────
 const S = {
-    root: { display: "flex", height: "100vh", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif", overflow: "hidden" },
-    chatPanel: { display: "flex", flexDirection: "column", width: 380, minWidth: 320, maxWidth: 420, background: "#fff", borderRight: "1px solid #e2e8f0", flexShrink: 0, height: "100vh" },
-    dashPanel: { flex: 1, display: "flex", flexDirection: "column", height: "100vh", overflow: "hidden", background: "#f0f2f5" },
+    root: { display: "flex", height: "var(--app-h, 100vh)", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif", overflow: "hidden" },
+    chatPanel: { display: "flex", flexDirection: "column", width: 380, minWidth: 320, maxWidth: 420, background: "#fff", borderRight: "1px solid #e2e8f0", flexShrink: 0, height: "var(--app-h, 100vh)" },
+    dashPanel: { flex: 1, display: "flex", flexDirection: "column", height: "var(--app-h, 100vh)", overflow: "hidden", background: "#f0f2f5" },
     header: { display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", background: "#1a5276", borderBottom: "1px solid #154360", flexShrink: 0 },
     headerAvatar: { width: 36, height: 36, borderRadius: "50%", background: "#2e86c1", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontWeight: 700, fontSize: 12, flexShrink: 0 },
     headerName: { color: "#fff", fontWeight: 700, fontSize: 14 },
@@ -3085,6 +3199,8 @@ const S = {
     printBack: { background: "rgba(255,255,255,0.15)", border: "1px solid rgba(255,255,255,0.25)", color: "#fff", padding: "6px 14px", borderRadius: 8, cursor: "pointer", fontSize: 13, fontWeight: 600 },
 };
 
+(function () { var fx = document.createElement('div'); fx.id = 'pend-faixa'; document.body.insertBefore(fx, document.body.firstChild);
+  ReactDOM.createRoot(fx).render(React.createElement(PendFaixa)); })();
 var root = ReactDOM.createRoot(document.getElementById('root'));
 root.render(React.createElement(App));
 </script>
