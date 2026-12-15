@@ -127,6 +127,9 @@ const PEND_TIPOS = {
   pedido: { label: "Pedido", plural: "Pedidos", icon: "🧾",
     etapas: ["Recebido", "Digitado na fábrica", "Confirmado", "Faturado", "Entregue"],
     prazos: [0, 2, 10, 7] },
+  proposta: { label: "Proposta", plural: "Propostas", icon: "📨",
+    etapas: ["Enviada ao cliente", "Cobrada", "Encerrada"],
+    prazos: [2, 5] },
   agendamento: { label: "Agendamento", plural: "Agendamentos", icon: "📅",
     etapas: ["A agendar", "Confirmado", "Realizado", "Próximo passo registrado"],
     prazos: [7, null, 1] },
@@ -226,6 +229,63 @@ async function sbDeletePendencia(id) {
     headers: { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY }
   });
   if (!res.ok) throw new Error("Supabase error: " + res.status);
+}
+
+// ── Propostas viram pendências automaticamente ──
+const PEND_PROP_DESDE = "2026-12-15"; // só propostas criadas a partir desta data
+function pendPropFechada(p) {
+  return ["aprovada", "recusada"].includes(p.status) || ["ganha", "perdida"].includes(p.crm_status);
+}
+function pendDeProposta(p) {
+  const cli = (typeof findCliente === "function" && p.clienteId) ? findCliente(p.clienteId) : null;
+  const ind = (SEED_DATA.industrias || []).find(i => i.id === p.industriaId);
+  const nomeInd = ind ? ind.nome : "";
+  const marca = PEND_MARCAS.find(m => m !== "Outra" && nomeInd.toLowerCase().includes(m.toLowerCase().split(" ")[0])) || nomeInd || "Outra";
+  let total = 0;
+  try { total = calcTotal(p); } catch (e) {}
+  const agora = new Date().toISOString();
+  return {
+    id: "pend_prop_" + p.id, tipoRegistro: "pendencia", tipo: "proposta", propostaId: p.id,
+    clienteId: p.clienteId || "", clienteNome: (cli && cli.nome) || p.clienteNome || (p.cliente && p.cliente.nome) || "—",
+    marca, descricao: "Revisar a proposta " + (p.numero || "") + " e cobrar o retorno do cliente",
+    numero: p.numero || "", valor: total ? total.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "",
+    responsavel: "Jaque", etapa: 0, prazo: pendAddDias(pendHoje(), 2), obs: "",
+    criadoEm: agora, historico: [{ data: agora, texto: "Criada automaticamente ao gerar a proposta " + (p.numero || "") }]
+  };
+}
+let _pendPropSync = null;
+function pendSincronizarPropostas(propostas) {
+  clearTimeout(_pendPropSync);
+  _pendPropSync = setTimeout(async () => {
+    try {
+      const recentes = (propostas || []).filter(p => p && p.id && ((p.createdAt || p.data || "").slice(0, 10) >= PEND_PROP_DESDE));
+      if (!recentes.length) return;
+      const lista = await sbLoadPendencias();
+      const porId = new Map(lista.map(x => [x.id, x]));
+      let mudou = false;
+      for (const p of recentes) {
+        const pid = "pend_prop_" + p.id;
+        const atual = porId.get(pid);
+        if (!atual && !pendPropFechada(p)) {
+          const novo = pendDeProposta(p);
+          const r = await fetch(SB_URL + "/rest/v1/quantitativos?on_conflict=id", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Prefer": "resolution=ignore-duplicates" },
+            body: JSON.stringify([{ id: novo.id, data: novo, updated_at: new Date().toISOString() }])
+          });
+          if (r.ok) { porId.set(pid, novo); mudou = true; }
+        } else if (atual && !pendConcluida(atual) && pendPropFechada(p)) {
+          const ganhou = p.status === "aprovada" || p.crm_status === "ganha";
+          const t = PEND_TIPOS.proposta;
+          const fim = { ...atual, etapa: t.etapas.length - 1, concluidoEm: new Date().toISOString(),
+            historico: [...(atual.historico || []), { data: new Date().toISOString(), texto: "Encerrada automaticamente: proposta " + (ganhou ? "aprovada" : "perdida") }] };
+          await sbSavePendencia(fim);
+          porId.set(pid, fim); mudou = true;
+        }
+      }
+      if (mudou) { const l = Array.from(porId.values()); pendAvisarFaixa(l); window.dispatchEvent(new CustomEvent("pend-mudou", { detail: l })); }
+    } catch (e) {}
+  }, 2500);
 }
 
 // ── Avisos na tela (notificações do navegador) ──
@@ -350,6 +410,7 @@ function PainelPendencias({ clientes, onBack }) {
   }, []);
 
   useEffect(() => { if (!carregando) pendAvisarFaixa(itens); }, [itens]);
+  useEffect(() => { const f = (e) => { if (!formRef.current) setItens(e.detail); }; window.addEventListener("pend-mudou", f); return () => window.removeEventListener("pend-mudou", f); }, []);
   const gravar = (item) => {
     setItens(prev => prev.some(x => x.id === item.id) ? prev.map(x => x.id === item.id ? item : x) : [...prev, item]);
     sbSavePendencia(item).then(() => setErro("")).catch(() => setErro("Atenção: a última alteração não foi salva no servidor. Verifique a internet e repita."));
@@ -366,6 +427,12 @@ function PainelPendencias({ clientes, onBack }) {
     gravar(comHist(up, "Etapa: " + t.etapas[nova]));
   };
   const excluir = (p) => {
+    if (p.tipo === "proposta") {
+      if (!confirm("Esta pend\u00EAncia veio de uma proposta e ser\u00E1 marcada como Encerrada (assim ela n\u00E3o volta a ser criada). Continuar?")) return;
+      const t = PEND_TIPOS.proposta;
+      gravar(comHist({ ...p, etapa: t.etapas.length - 1, concluidoEm: new Date().toISOString() }, "Encerrada manualmente"));
+      return;
+    }
     if (!confirm("Excluir esta pendência? Não dá para desfazer.")) return;
     setItens(prev => prev.filter(x => x.id !== p.id));
     sbDeletePendencia(p.id).catch(() => { setErro("Não foi possível excluir no servidor."); carregar(); });
@@ -503,10 +570,10 @@ function PainelPendencias({ clientes, onBack }) {
         campo("Marca", h("select", { value: form.marca, onChange: e => setF("marca", e.target.value), style: inp }, PEND_MARCAS.map(m => h("option", { key: m, value: m }, m))), { flex: 1 }),
         campo("Responsável", h("select", { value: form.responsavel, onChange: e => setF("responsavel", e.target.value), style: inp }, PEND_RESP.map(m => h("option", { key: m, value: m }, m))), { flex: 1 })),
       campo("Descrição *", h("textarea", { rows: 2, value: form.descricao, onChange: e => setF("descricao", e.target.value),
-        placeholder: form.tipo === "quantitativo" ? "Ex.: Forro e paredes do bloco B \u2013 projeto enviado para levantamento" : form.tipo === "pedido" ? "Ex.: 120 chapas ST 12,5 + perfis" : form.tipo === "agendamento" ? "Ex.: Apresentar Emmeti ao eng. de instalações" : form.tipo === "assistencia" ? "Ex.: Chapas com borda danificada na entrega" : "Ex.: Cadastro novo na Placo", style: inp })),
+        placeholder: form.tipo === "proposta" ? "Ex.: Revisar a proposta P-045 e cobrar o retorno" : form.tipo === "quantitativo" ? "Ex.: Forro e paredes do bloco B \u2013 projeto enviado para levantamento" : form.tipo === "pedido" ? "Ex.: 120 chapas ST 12,5 + perfis" : form.tipo === "agendamento" ? "Ex.: Apresentar Emmeti ao eng. de instalações" : form.tipo === "assistencia" ? "Ex.: Chapas com borda danificada na entrega" : "Ex.: Cadastro novo na Placo", style: inp })),
       h("div", { style: { display: "flex", gap: 10 } },
-        campo(form.tipo === "assistencia" ? "Protocolo na fábrica" : form.tipo === "pedido" ? "Nº do pedido" : "Nº / referência", h("input", { value: form.numero, onChange: e => setF("numero", e.target.value), style: inp }), { flex: 1 }),
-        form.tipo === "pedido" && campo("Valor (R$)", h("input", { value: form.valor, onChange: e => setF("valor", e.target.value), placeholder: "0,00", style: inp }), { flex: 1 })),
+        campo(form.tipo === "assistencia" ? "Protocolo na fábrica" : form.tipo === "pedido" ? "Nº do pedido" : form.tipo === "proposta" ? "Nº da proposta" : "Nº / referência", h("input", { value: form.numero, onChange: e => setF("numero", e.target.value), style: inp }), { flex: 1 }),
+        ["pedido", "proposta"].includes(form.tipo) && campo("Valor (R$)", h("input", { value: form.valor, onChange: e => setF("valor", e.target.value), placeholder: "0,00", style: inp }), { flex: 1 })),
       h("div", { style: { display: "flex", gap: 10 } },
         campo("Etapa atual", h("select", { value: form.etapa, onChange: e => setF("etapa", Number(e.target.value)), style: inp }, t.etapas.map((e, i) => h("option", { key: i, value: i }, e))), { flex: 1 }),
         campo(form.tipo === "agendamento" ? "Data da visita" : form.tipo === "quantitativo" && form.etapa === 0 ? "Retorno previsto" : "Prazo", h("input", { type: "date", value: form.prazo || "", onChange: e => setF("prazo", e.target.value), style: inp }), { flex: 1 })),
@@ -870,6 +937,8 @@ function App() {
     const [showNovoQuant, setShowNovoQuant] = useState(false);
     const [showPendencias, setShowPendencias] = useState(false);
     const [pendAtrasadas, setPendAtrasadas] = useState(0);
+    useEffect(() => { pendSincronizarPropostas(propostas); }, [propostas]);
+    useEffect(() => { const f = (e) => setPendAtrasadas(e.detail.filter(p => pendStatus(p) === "atrasado").length); window.addEventListener("pend-mudou", f); return () => window.removeEventListener("pend-mudou", f); }, []);
     useEffect(() => { const f = () => setShowPendencias(true); window.addEventListener("pend-abrir", f); return () => window.removeEventListener("pend-abrir", f); }, []);
     const [dashSearch, setDashSearch] = useState("");
     const [driveStatus, setDriveStatus] = useState("");
