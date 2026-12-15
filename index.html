@@ -96,7 +96,7 @@ async function sbLoadQuantitativos() {
   });
   if (!res.ok) throw new Error("Supabase error: " + res.status);
   const rows = await res.json();
-  return rows.map(r => r.data);
+  return rows.map(r => r.data).filter(d => d && d.tipoRegistro !== "pendencia");
 }
 
 async function sbDeleteQuantitativo(id) {
@@ -115,6 +115,305 @@ function diasQuant(q) {
   const previsto = new Date(q.dataEnvio);
   previsto.setDate(previsto.getDate() + (q.prazoDias || 15));
   return Math.ceil((previsto - Date.now()) / 86400000);
+}
+
+// ── Pendências (cadastros, pedidos, agendamentos, assistências) ─────────────
+// Guardadas na tabela "quantitativos" do Supabase com data.tipoRegistro = "pendencia"
+// (não exige criar tabela nova). sbLoadQuantitativos filtra esses registros.
+const PEND_TIPOS = {
+  cadastro: { label: "Cadastro", plural: "Cadastros", icon: "🗂️",
+    etapas: ["Solicitado", "Documentos recebidos", "Enviado à fábrica", "Aprovado"],
+    prazos: [3, 1, 7] },
+  pedido: { label: "Pedido", plural: "Pedidos", icon: "🧾",
+    etapas: ["Recebido", "Digitado na fábrica", "Confirmado", "Faturado", "Entregue"],
+    prazos: [0, 2, 10, 7] },
+  agendamento: { label: "Agendamento", plural: "Agendamentos", icon: "📅",
+    etapas: ["A agendar", "Confirmado", "Realizado", "Próximo passo registrado"],
+    prazos: [7, null, 1] },
+  assistencia: { label: "Assistência", plural: "Assistências", icon: "🛠️",
+    etapas: ["Aberta", "Enviada à fábrica", "Em análise", "Resolvida", "Cliente avisado"],
+    prazos: [1, 7, 7, 1] }
+};
+const PEND_MARCAS = ["Placo", "Brasilit", "Quartzolit", "Isover", "Ecophon", "Salvaro", "Emmeti", "Relvaplac", "BPS Ambiental", "Outra"];
+const PEND_RESP = ["Assistente", "Chazan"];
+
+function pendHoje() {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function pendAddDias(iso, n) {
+  const d = new Date(iso + "T12:00:00");
+  d.setDate(d.getDate() + n);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function pendFmtData(iso) {
+  if (!iso) return "—";
+  const p = iso.slice(0, 10).split("-");
+  return p[2] + "/" + p[1] + "/" + p[0];
+}
+function pendConcluida(p) {
+  const t = PEND_TIPOS[p.tipo];
+  return !t || p.etapa >= t.etapas.length - 1;
+}
+function pendDias(p) {
+  if (!p.prazo) return 9999;
+  return Math.round((new Date(p.prazo + "T12:00:00") - new Date(pendHoje() + "T12:00:00")) / 86400000);
+}
+function pendStatus(p) {
+  if (pendConcluida(p)) return "concluida";
+  const d = pendDias(p);
+  return d < 0 ? "atrasado" : d === 0 ? "hoje" : "ok";
+}
+
+async function sbSavePendencia(item) {
+  const res = await fetch(SB_URL + "/rest/v1/quantitativos?on_conflict=id", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Prefer": "resolution=merge-duplicates" },
+    body: JSON.stringify([{ id: item.id, data: item, updated_at: new Date().toISOString() }])
+  });
+  if (!res.ok) throw new Error("Supabase error: " + res.status);
+  return { ok: true };
+}
+async function sbLoadPendencias() {
+  const res = await fetch(SB_URL + "/rest/v1/quantitativos?select=id,data&id=like.pend_*", {
+    headers: { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY }
+  });
+  if (!res.ok) throw new Error("Supabase error: " + res.status);
+  const rows = await res.json();
+  return rows.map(r => r.data).filter(d => d && d.tipoRegistro === "pendencia");
+}
+async function sbDeletePendencia(id) {
+  const res = await fetch(SB_URL + "/rest/v1/quantitativos?id=eq." + encodeURIComponent(id), {
+    method: "DELETE",
+    headers: { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY }
+  });
+  if (!res.ok) throw new Error("Supabase error: " + res.status);
+}
+
+function PainelPendencias({ clientes, onBack }) {
+  const h = React.createElement;
+  const [itens, setItens] = useState([]);
+  const [carregando, setCarregando] = useState(true);
+  const [erro, setErro] = useState("");
+  const [aba, setAba] = useState("urgente");
+  const [busca, setBusca] = useState("");
+  const [resp, setResp] = useState("todos");
+  const [form, setForm] = useState(null);
+  const [notaId, setNotaId] = useState(null);
+  const [notaTexto, setNotaTexto] = useState("");
+  const [histAberto, setHistAberto] = useState({});
+  const formRef = useRef(null);
+  formRef.current = form || notaId;
+
+  const carregar = () => {
+    sbLoadPendencias()
+      .then(ps => { setItens(ps); setErro(""); setCarregando(false); })
+      .catch(() => { setErro("Não foi possível carregar as pendências do servidor. Verifique a internet e clique em Atualizar."); setCarregando(false); });
+  };
+  useEffect(() => {
+    carregar();
+    const t = setInterval(() => { if (!formRef.current) carregar(); }, 60000);
+    return () => clearInterval(t);
+  }, []);
+
+  const gravar = (item) => {
+    setItens(prev => prev.some(x => x.id === item.id) ? prev.map(x => x.id === item.id ? item : x) : [...prev, item]);
+    sbSavePendencia(item).then(() => setErro("")).catch(() => setErro("Atenção: a última alteração não foi salva no servidor. Verifique a internet e repita."));
+  };
+  const comHist = (p, texto) => ({ ...p, historico: [...(p.historico || []), { data: new Date().toISOString(), texto }] });
+
+  const avancar = (p) => {
+    const t = PEND_TIPOS[p.tipo];
+    const nova = Math.min(p.etapa + 1, t.etapas.length - 1);
+    let up = { ...p, etapa: nova };
+    const dias = t.prazos[nova];
+    if (nova >= t.etapas.length - 1) up.concluidoEm = new Date().toISOString();
+    else if (dias !== null && dias !== undefined) up.prazo = pendAddDias(pendHoje(), dias);
+    gravar(comHist(up, "Etapa: " + t.etapas[nova]));
+  };
+  const excluir = (p) => {
+    if (!confirm("Excluir esta pendência? Não dá para desfazer.")) return;
+    setItens(prev => prev.filter(x => x.id !== p.id));
+    sbDeletePendencia(p.id).catch(() => { setErro("Não foi possível excluir no servidor."); carregar(); });
+  };
+  const salvarNota = () => {
+    const p = itens.find(x => x.id === notaId);
+    if (p && notaTexto.trim()) gravar(comHist(p, "Nota: " + notaTexto.trim()));
+    setNotaId(null); setNotaTexto("");
+  };
+
+  const novo = (tipo) => setForm({
+    id: "", tipo, clienteNome: "", marca: "Placo", descricao: "", numero: "", valor: "",
+    responsavel: "Assistente", etapa: 0, prazo: pendAddDias(pendHoje(), PEND_TIPOS[tipo].prazos[0]), obs: ""
+  });
+  const salvarForm = () => {
+    const f = form;
+    if (!f.clienteNome.trim() || !f.descricao.trim()) { alert("Preencha o cliente e a descrição."); return; }
+    const cli = clientes.find(c => (c.nome || "").toLowerCase() === f.clienteNome.trim().toLowerCase());
+    const t = PEND_TIPOS[f.tipo];
+    if (f.etapa > t.etapas.length - 1) f.etapa = t.etapas.length - 1;
+    let item = { ...f, clienteNome: f.clienteNome.trim(), clienteId: cli ? cli.id : "", etapa: Number(f.etapa), tipoRegistro: "pendencia" };
+    if (!item.id) {
+      item.id = "pend_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+      item.criadoEm = new Date().toISOString();
+      item = comHist(item, "Criada em " + t.etapas[item.etapa]);
+    } else {
+      const antigo = itens.find(x => x.id === item.id);
+      if (antigo && antigo.etapa !== item.etapa) item = comHist(item, "Etapa: " + t.etapas[item.etapa]);
+      else item = comHist(item, "Editada");
+    }
+    if (pendConcluida(item) && !item.concluidoEm) item.concluidoEm = new Date().toISOString();
+    if (!pendConcluida(item)) delete item.concluidoEm;
+    gravar(item);
+    setForm(null);
+  };
+
+  // ── filtros ──
+  const q = busca.trim().toLowerCase();
+  const visiveis = itens.filter(p =>
+    (resp === "todos" || p.responsavel === resp) &&
+    (!q || [p.clienteNome, p.descricao, p.numero, p.marca].some(v => (v || "").toLowerCase().includes(q))));
+  const abertas = visiveis.filter(p => !pendConcluida(p));
+  const atrasadas = abertas.filter(p => pendStatus(p) === "atrasado");
+  const hoje = abertas.filter(p => pendStatus(p) === "hoje");
+  const mesAtual = pendHoje().slice(0, 7);
+  const concluidas = visiveis.filter(p => pendConcluida(p));
+  const concluidasMes = concluidas.filter(p => (p.concluidoEm || "").slice(0, 7) === mesAtual);
+  const porPrazo = (a, b) => pendDias(a) - pendDias(b);
+  let lista;
+  if (aba === "urgente") lista = [...atrasadas, ...hoje].sort(porPrazo);
+  else if (aba === "concluidas") lista = concluidas.slice().sort((a, b) => (b.concluidoEm || "").localeCompare(a.concluidoEm || "")).slice(0, 100);
+  else lista = abertas.filter(p => p.tipo === aba).sort(porPrazo);
+
+  // ── estilos ──
+  const lbl = { display: "block", color: "#64748b", fontSize: 12, fontWeight: 600, marginBottom: 4 };
+  const inp = { width: "100%", padding: "9px 12px", background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 8, fontSize: 14, color: "#1e293b", boxSizing: "border-box", outline: "none" };
+  const cor = { atrasado: "#dc2626", hoje: "#f59e0b", ok: "#3b82f6", concluida: "#16a34a" };
+
+  const kpi = (num, label, sub, color, onClick) => h("div", { style: { ...S.kpiCard, cursor: "pointer" }, onClick },
+    h("div", { style: { ...S.kpiNum, color } }, num),
+    h("div", { style: S.kpiLabel }, label),
+    h("div", { style: S.kpiSub }, sub));
+
+  const tabs = [
+    { key: "urgente", label: "⚠️ Atrasadas e hoje", count: atrasadas.length + hoje.length },
+    ...Object.keys(PEND_TIPOS).map(k => ({ key: k, label: PEND_TIPOS[k].icon + " " + PEND_TIPOS[k].plural, count: abertas.filter(p => p.tipo === k).length })),
+    { key: "concluidas", label: "✅ Concluídas", count: 0 }
+  ];
+
+  const card = (p) => {
+    const t = PEND_TIPOS[p.tipo] || PEND_TIPOS.cadastro;
+    const st = pendStatus(p);
+    const d = pendDias(p);
+    const c = cor[st];
+    const txtPrazo = st === "concluida" ? "✅ Concluída " + pendFmtData((p.concluidoEm || "").slice(0, 10))
+      : st === "atrasado" ? Math.abs(d) + "D ATRASADO" : st === "hoje" ? "vence hoje" : "em " + d + (d === 1 ? " dia" : " dias");
+    const hist = (p.historico || []).slice().reverse();
+    const aberto = histAberto[p.id];
+    return h("div", { key: p.id, style: { ...S.propCard, borderLeftColor: c } },
+      h("div", { style: S.propCardRow },
+        h("div", { style: { minWidth: 0 } },
+          h("div", { style: { display: "flex", gap: 6, alignItems: "center", marginBottom: 4, flexWrap: "wrap" } },
+            h("span", { style: { ...S.statusBadge, background: "#eff6ff", color: "#1d4ed8" } }, t.icon + " " + t.label),
+            p.marca && h("span", { style: { ...S.statusBadge, background: "#f1f5f9", color: "#475569" } }, p.marca),
+            p.numero && h("span", { style: { fontSize: 11, color: "#94a3b8", fontFamily: "monospace" } }, "Nº " + p.numero)),
+          h("div", { style: S.propCardName }, p.clienteNome || "—"),
+          h("div", { style: { fontSize: 13, color: "#475569", marginTop: 3 } }, p.descricao),
+          p.obs && h("div", { style: { fontSize: 12, color: "#94a3b8", marginTop: 3, fontStyle: "italic" } }, p.obs)),
+        h("div", { style: { textAlign: "right", flexShrink: 0, marginLeft: 12 } },
+          h("div", { style: { ...S.propCardDays, color: c, fontSize: 12 } }, txtPrazo),
+          st !== "concluida" && h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 2 } },
+            (p.tipo === "agendamento" ? "Visita " : "Prazo ") + pendFmtData(p.prazo)),
+          h("div", { style: { fontSize: 11, color: "#64748b", marginTop: 4 } }, "👤 " + (p.responsavel || "—")),
+          p.valor && h("div", { style: { fontSize: 13, fontWeight: 700, color: "#1e293b", marginTop: 4 } }, "R$ " + p.valor))),
+      h("div", { style: { display: "flex", gap: 4, marginTop: 10, flexWrap: "wrap" } },
+        t.etapas.map((e, i) => h("span", { key: i, style: {
+          fontSize: 11, padding: "3px 8px", borderRadius: 10, fontWeight: i === p.etapa ? 700 : 500,
+          background: i < p.etapa ? "#dcfce7" : i === p.etapa ? c : "#f1f5f9",
+          color: i < p.etapa ? "#166534" : i === p.etapa ? "#fff" : "#94a3b8" } }, (i < p.etapa ? "✓ " : "") + e))),
+      aberto && hist.length > 0 && h("div", { style: { marginTop: 10, padding: "8px 10px", background: "#f8fafc", borderRadius: 8, maxHeight: 160, overflowY: "auto" } },
+        hist.map((x, i) => h("div", { key: i, style: { fontSize: 12, color: "#475569", padding: "2px 0" } },
+          h("span", { style: { color: "#94a3b8" } }, new Date(x.data).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) + "  "), x.texto))),
+      h("div", { style: S.propCardBtns },
+        st !== "concluida" && h("button", { style: S.propBtnGreen, onClick: () => avancar(p) }, "→ " + t.etapas[p.etapa + 1]),
+        h("button", { style: S.propBtnGhost, onClick: () => setForm({ valor: "", numero: "", obs: "", ...p }) }, "✎ Editar"),
+        h("button", { style: S.propBtnGhost, onClick: () => { setNotaId(p.id); setNotaTexto(""); } }, "📝 Nota"),
+        h("button", { style: { ...S.propBtnGhost, flex: "none", padding: "7px 10px" }, onClick: () => setHistAberto(o => ({ ...o, [p.id]: !o[p.id] })) }, "🕒 " + hist.length),
+        h("button", { style: { ...S.propBtnGhost, flex: "none", padding: "7px 10px", color: "#dc2626" }, onClick: () => excluir(p) }, "🗑")));
+  };
+
+  const modal = (titulo, corpo, onOk, okLabel) => h("div", { style: { position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50, padding: 16 } },
+    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 520, maxHeight: "92vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" } },
+      h("div", { style: { padding: "14px 18px", borderBottom: "1px solid #e2e8f0", fontWeight: 700, fontSize: 15, color: "#1e293b" } }, titulo),
+      h("div", { style: { padding: 18, overflowY: "auto" } }, corpo),
+      h("div", { style: { padding: "12px 18px", borderTop: "1px solid #e2e8f0", display: "flex", gap: 8, justifyContent: "flex-end" } },
+        h("button", { style: { ...S.propBtnGhost, flex: "none", padding: "8px 16px" }, onClick: () => { setForm(null); setNotaId(null); } }, "Cancelar"),
+        h("button", { style: { ...S.propBtnGreen, flex: "none", padding: "8px 18px" }, onClick: onOk }, okLabel))));
+
+  const campo = (label, el, extra) => h("div", { style: { marginBottom: 12, ...(extra || {}) } }, h("label", { style: lbl }, label), el);
+  const setF = (k, v) => setForm(f => ({ ...f, [k]: v }));
+
+  let formModal = null;
+  if (form) {
+    const t = PEND_TIPOS[form.tipo];
+    formModal = modal(form.id ? "Editar pendência" : "Nova pendência", h(React.Fragment, null,
+      campo("Tipo", h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+        Object.keys(PEND_TIPOS).map(k => h("button", { key: k, onClick: () => setForm(f => ({ ...f, tipo: k, etapa: f.id ? Math.min(f.etapa, PEND_TIPOS[k].etapas.length - 1) : 0 })),
+          style: { padding: "7px 12px", borderRadius: 8, fontSize: 13, cursor: "pointer", fontWeight: 600,
+            border: form.tipo === k ? "2px solid #1a5276" : "1px solid #e2e8f0", background: form.tipo === k ? "#eff6ff" : "#fff", color: "#1e293b" } },
+          PEND_TIPOS[k].icon + " " + PEND_TIPOS[k].label)))),
+      campo("Cliente *", h(React.Fragment, null,
+        h("input", { list: "pend-clientes", value: form.clienteNome, onChange: e => setF("clienteNome", e.target.value), placeholder: "Digite para buscar ou escreva um nome novo", style: inp }),
+        h("datalist", { id: "pend-clientes" }, clientes.filter(c => c && c.nome).map(c => h("option", { key: c.id, value: c.nome }))))),
+      h("div", { style: { display: "flex", gap: 10 } },
+        campo("Marca", h("select", { value: form.marca, onChange: e => setF("marca", e.target.value), style: inp }, PEND_MARCAS.map(m => h("option", { key: m, value: m }, m))), { flex: 1 }),
+        campo("Responsável", h("select", { value: form.responsavel, onChange: e => setF("responsavel", e.target.value), style: inp }, PEND_RESP.map(m => h("option", { key: m, value: m }, m))), { flex: 1 })),
+      campo("Descrição *", h("textarea", { rows: 2, value: form.descricao, onChange: e => setF("descricao", e.target.value),
+        placeholder: form.tipo === "pedido" ? "Ex.: 120 chapas ST 12,5 + perfis" : form.tipo === "agendamento" ? "Ex.: Apresentar Emmeti ao eng. de instalações" : form.tipo === "assistencia" ? "Ex.: Chapas com borda danificada na entrega" : "Ex.: Cadastro novo na Placo", style: inp })),
+      h("div", { style: { display: "flex", gap: 10 } },
+        campo(form.tipo === "assistencia" ? "Protocolo na fábrica" : form.tipo === "pedido" ? "Nº do pedido" : "Nº / referência", h("input", { value: form.numero, onChange: e => setF("numero", e.target.value), style: inp }), { flex: 1 }),
+        form.tipo === "pedido" && campo("Valor (R$)", h("input", { value: form.valor, onChange: e => setF("valor", e.target.value), placeholder: "0,00", style: inp }), { flex: 1 })),
+      h("div", { style: { display: "flex", gap: 10 } },
+        campo("Etapa atual", h("select", { value: form.etapa, onChange: e => setF("etapa", Number(e.target.value)), style: inp }, t.etapas.map((e, i) => h("option", { key: i, value: i }, e))), { flex: 1 }),
+        campo(form.tipo === "agendamento" ? "Data da visita" : "Prazo", h("input", { type: "date", value: form.prazo || "", onChange: e => setF("prazo", e.target.value), style: inp }), { flex: 1 })),
+      campo("Observações", h("textarea", { rows: 2, value: form.obs, onChange: e => setF("obs", e.target.value), style: inp }))
+    ), salvarForm, "✓ Salvar");
+  }
+  const notaModal = notaId && modal("Adicionar nota ao histórico",
+    h("textarea", { rows: 3, autoFocus: true, value: notaTexto, onChange: e => setNotaTexto(e.target.value), placeholder: "Ex.: Liguei para a fábrica, retorno prometido para sexta", style: inp }),
+    salvarNota, "✓ Salvar nota");
+
+  return h("div", { style: { display: "flex", flexDirection: "column", height: "100vh", background: "#f0f2f5", fontFamily: "'Inter', system-ui, sans-serif" } },
+    h("div", { style: { ...S.header, justifyContent: "space-between" } },
+      h("button", { onClick: () => onBack(atrasadas.length), style: S.printBack }, "← Voltar"),
+      h("span", { style: { color: "#f1f5f9", fontWeight: 700, fontSize: 15 } }, "📋 Pendências"),
+      h("div", { style: { display: "flex", gap: 8 } },
+        h("button", { onClick: carregar, style: S.printBack }, "↻ Atualizar"),
+        h("button", { onClick: () => novo(["cadastro", "pedido", "agendamento", "assistencia"].includes(aba) ? aba : "pedido"), style: { ...S.printBtn, background: "#16a34a" } }, "+ Nova pendência"))),
+    erro && h("div", { style: { background: "#fee2e2", color: "#991b1b", padding: "8px 24px", fontSize: 13, fontWeight: 600 } }, erro),
+    h("div", { style: S.kpiRow },
+      kpi(atrasadas.length, "Atrasadas", "prazo vencido", "#dc2626", () => setAba("urgente")),
+      kpi(hoje.length, "Vencem hoje", pendFmtData(pendHoje()), "#f59e0b", () => setAba("urgente")),
+      kpi(abertas.length, "Em andamento", "todas as abertas", "#3b82f6", () => setAba("urgente")),
+      kpi(concluidasMes.length, "Concluídas", "este mês", "#16a34a", () => setAba("concluidas"))),
+    h("div", { style: { display: "flex", gap: 10, padding: "0 24px 8px", flexShrink: 0 } },
+      h("input", { value: busca, onChange: e => setBusca(e.target.value), placeholder: "🔍 Buscar por cliente, descrição, nº ou marca…",
+        style: { flex: 1, padding: "8px 12px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13, outline: "none", background: "#fff", color: "#1e293b" } }),
+      h("select", { value: resp, onChange: e => setResp(e.target.value), style: { padding: "8px 12px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13, background: "#fff", color: "#1e293b" } },
+        h("option", { value: "todos" }, "Todos os responsáveis"), PEND_RESP.map(r => h("option", { key: r, value: r }, r)))),
+    h("div", { style: { ...S.tabsRow, overflowX: "auto" } }, tabs.map(tb => h("button", { key: tb.key, style: { ...S.tab, whiteSpace: "nowrap", ...(aba === tb.key ? S.tabActive : {}) }, onClick: () => setAba(tb.key) },
+      tb.label,
+      tb.count > 0 && h("span", { style: { marginLeft: 6, background: tb.key === "urgente" ? "#dc2626" : aba === tb.key ? "#1a5276" : "#e2e8f0", color: tb.key === "urgente" || aba === tb.key ? "#fff" : "#64748b",
+        fontSize: 11, fontWeight: 700, borderRadius: 10, padding: "1px 7px", display: "inline-block" } }, tb.count)))),
+    h("div", { style: S.dashContent },
+      carregando ? h("div", { style: { textAlign: "center", color: "#94a3b8", marginTop: 60, fontSize: 14 } }, "Carregando…")
+      : lista.length === 0 ? h("div", { style: { textAlign: "center", color: "#94a3b8", marginTop: 60, fontSize: 14 } },
+          h("div", { style: { fontSize: 40, marginBottom: 12 } }, aba === "urgente" ? "🎉" : "📭"),
+          aba === "urgente" ? "Nada atrasado nem vencendo hoje." : "Nenhuma pendência aqui.")
+      : h(React.Fragment, null,
+          h("div", { style: S.dashSectionLabel }, lista.length, " pendência(s)"),
+          lista.map(card))),
+    formModal, notaModal);
 }
 
 var App;
@@ -420,6 +719,8 @@ function App() {
     const [dashTab, setDashTab] = useState("followup");
     const [quantitativos, setQuantitativos] = useState([]);
     const [showNovoQuant, setShowNovoQuant] = useState(false);
+    const [showPendencias, setShowPendencias] = useState(false);
+    const [pendAtrasadas, setPendAtrasadas] = useState(0);
     const [dashSearch, setDashSearch] = useState("");
     const [driveStatus, setDriveStatus] = useState("");
     const [driveFiles, setDriveFiles] = useState([]);
@@ -428,6 +729,7 @@ function App() {
     const inputRef = useRef(null);
     useEffect(() => {
         sbLoadQuantitativos().then(qs => setQuantitativos(qs)).catch(() => {});
+        sbLoadPendencias().then(ps => setPendAtrasadas(ps.filter(p => pendStatus(p) === "atrasado").length)).catch(() => {});
         Promise.all([loadPropostas(), loadCustomClientes(), loadCustomProdutos()]).then(([p, cc, cp]) => {
             // Auto-sync: Supabase é a fonte da verdade no startup
             // Local só adiciona propostas criadas offline que ainda não chegaram ao servidor
@@ -1602,6 +1904,12 @@ Observações? (ou pule)`,
                 pushBot({ id: "prod_saved", text: `✅ Produto *${novo.nome}* cadastrado!`, chips: [{ label: "➕ Novo Produto", value: "cadastrar_produto" }, { label: "📋 Nova Proposta", value: "new_proposta" }, { label: "🏠 Menu Inicial", value: "menu" }] });
             } });
     }
+    if (showPendencias) {
+        return React.createElement(PainelPendencias, {
+            clientes: [...SEED_DATA.clientes, ...customClientes],
+            onBack: (n) => { setPendAtrasadas(n); setShowPendencias(false); }
+        });
+    }
     if (showNovoQuant) {
         return React.createElement(NovoQuantitativo, {
             clientes: [...SEED_DATA.clientes, ...customClientes],
@@ -1945,6 +2253,8 @@ Observações? (ou pule)`,
                     React.createElement("div", { style: S.dashTitle }, dashTab === "quantitativos" ? "Quantitativos" : "Painel de Propostas"),
                     React.createElement("div", { style: S.dashSub }, new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" }))),
                 React.createElement("div", { style: { display: "flex", gap: 10 } },
+                    React.createElement("button", { onClick: () => setShowPendencias(true), style: { padding: "9px 18px", background: "#334155", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", gap: 6 } }, "\uD83D\uDCCB Pend\u00EAncias",
+                        pendAtrasadas > 0 && React.createElement("span", { style: { background: "#dc2626", color: "#fff", fontSize: 11, fontWeight: 700, borderRadius: 10, padding: "1px 7px" } }, pendAtrasadas)),
                     React.createElement("button", { onClick: () => setDashTab(dashTab === "quantitativos" ? "followup" : "quantitativos"), style: { padding: "9px 18px", background: dashTab === "quantitativos" ? "#0f172a" : "#334155", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer" } }, "\uD83D\uDCE6 Quantitativos"),
                     React.createElement("button", { onClick: () => dashTab === "quantitativos" ? setShowNovoQuant(true) : processActionWrapped("new_proposta", "Nova Proposta", null), style: { padding: "9px 18px", background: "#1a5276", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer" } }, dashTab === "quantitativos" ? "+ Novo Quantitativo" : "+ Nova Proposta"))),
             React.createElement("div", { style: S.kpiRow },
