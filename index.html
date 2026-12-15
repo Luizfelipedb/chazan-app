@@ -96,7 +96,7 @@ async function sbLoadQuantitativos() {
   });
   if (!res.ok) throw new Error("Supabase error: " + res.status);
   const rows = await res.json();
-  return rows.map(r => r.data).filter(d => d && d.tipoRegistro !== "pendencia");
+  return rows.map(r => r.data).filter(d => d && d.tipoRegistro !== "pendencia" && !String(d.id || "").startsWith("quant_"));
 }
 
 async function sbDeleteQuantitativo(id) {
@@ -130,11 +130,14 @@ const PEND_TIPOS = {
   agendamento: { label: "Agendamento", plural: "Agendamentos", icon: "📅",
     etapas: ["A agendar", "Confirmado", "Realizado", "Próximo passo registrado"],
     prazos: [7, null, 1] },
+  quantitativo: { label: "Quantitativo", plural: "Quantitativos", icon: "📦",
+    etapas: ["Enviado à fábrica", "Recebido", "Proposta enviada"],
+    prazos: [15, 2] },
   assistencia: { label: "Assistência", plural: "Assistências", icon: "🛠️",
     etapas: ["Aberta", "Enviada à fábrica", "Em análise", "Resolvida", "Cliente avisado"],
     prazos: [1, 7, 7, 1] }
 };
-const PEND_MARCAS = ["Placo", "Brasilit", "Quartzolit", "Isover", "Ecophon", "Salvaro", "Emmeti", "Relvaplac", "BPS Ambiental", "Outra"];
+const PEND_MARCAS = ["Placo", "Brasilit", "Quartzolit", "Isover", "Ecophon", "Salvaro", "Emmeti", "Relvaplac", "BPS Ambiental", "Sonex", "ADFORS", "Outra"];
 const PEND_RESP = ["Jaque", "Chazan"];
 
 function pendHoje() {
@@ -174,13 +177,47 @@ async function sbSavePendencia(item) {
   if (!res.ok) throw new Error("Supabase error: " + res.status);
   return { ok: true };
 }
+function pendDeQuantitativo(q) {
+  const cli = (typeof findCliente === "function" && q.clienteId) ? findCliente(q.clienteId) : null;
+  const ind = (SEED_DATA.industrias || []).find(i => i.id === q.industriaId);
+  const nomeInd = ind ? ind.nome : "";
+  const marca = PEND_MARCAS.find(m => m !== "Outra" && nomeInd.toLowerCase().includes(m.toLowerCase().split(" ")[0])) || nomeInd || "Outra";
+  const envio = (q.dataEnvio || pendHoje()).slice(0, 10);
+  const recebido = q.status === "recebido";
+  const item = {
+    id: "pend_" + q.id, tipoRegistro: "pendencia", tipo: "quantitativo",
+    clienteId: q.clienteId || "", clienteNome: (cli && cli.nome) || q.clienteNome || "\u2014",
+    marca, descricao: q.descricao || "", numero: "", valor: "", responsavel: "Chazan",
+    etapa: recebido ? 2 : 0, prazo: pendAddDias(envio, Number(q.prazoDias) || 15), obs: q.obs || "",
+    criadoEm: envio + "T12:00:00.000Z", origem: q.id,
+    historico: [{ data: envio + "T12:00:00.000Z", texto: "Enviado \u00E0 f\u00E1brica (trazido de Quantitativos)" }]
+  };
+  if (recebido) item.concluidoEm = new Date().toISOString();
+  return item;
+}
 async function sbLoadPendencias() {
-  const res = await fetch(SB_URL + "/rest/v1/quantitativos?select=id,data&id=like.pend_*", {
+  const res = await fetch(SB_URL + "/rest/v1/quantitativos?select=id,data&or=(id.like.pend_*,id.like.quant_*)", {
     headers: { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY }
   });
   if (!res.ok) throw new Error("Supabase error: " + res.status);
   const rows = await res.json();
-  return rows.map(r => r.data).filter(d => d && d.tipoRegistro === "pendencia")
+  const ids = new Set(rows.map(r => r.id));
+  const antigos = rows.filter(r => r.id.startsWith("quant_") && r.data && r.data.tipoRegistro !== "pendencia");
+  const convertidos = antigos.filter(r => !ids.has("pend_" + r.id)).map(r => pendDeQuantitativo(r.data));
+  if (convertidos.length) {
+    try {
+      const up = await fetch(SB_URL + "/rest/v1/quantitativos?on_conflict=id", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Prefer": "resolution=ignore-duplicates" },
+        body: JSON.stringify(convertidos.map(c => ({ id: c.id, data: c, updated_at: new Date().toISOString() })))
+      });
+      if (up.ok) convertidos.forEach(c => rows.push({ id: c.id, data: c }));
+    } catch (e) {}
+  }
+  // apaga o registro antigo só quando a cópia já está salva
+  const salvos = new Set(rows.map(r => r.id));
+  antigos.filter(r => salvos.has("pend_" + r.id)).forEach(r => { sbDeleteQuantitativo(r.id).catch(() => {}); });
+  return rows.filter(r => r.id.startsWith("pend_")).map(r => r.data).filter(d => d && d.tipoRegistro === "pendencia")
     .map(d => d.responsavel === "Assistente" ? { ...d, responsavel: "Jaque" } : d);
 }
 async function sbDeletePendencia(id) {
@@ -420,7 +457,7 @@ function PainelPendencias({ clientes, onBack }) {
         h("div", { style: { textAlign: "right", flexShrink: 0, marginLeft: 12 } },
           h("div", { style: { ...S.propCardDays, color: c, fontSize: 12 } }, txtPrazo),
           st !== "concluida" && h("div", { style: { fontSize: 11, color: "#94a3b8", marginTop: 2 } },
-            (p.tipo === "agendamento" ? "Visita " : "Prazo ") + pendFmtData(p.prazo)),
+            (p.tipo === "agendamento" ? "Visita " : p.tipo === "quantitativo" && p.etapa === 0 ? "Retorno " : "Prazo ") + pendFmtData(p.prazo)),
           h("div", { style: { fontSize: 11, color: "#64748b", marginTop: 4 } }, "👤 " + (p.responsavel || "—")),
           p.valor && h("div", { style: { fontSize: 13, fontWeight: 700, color: "#1e293b", marginTop: 4 } }, "R$ " + p.valor))),
       h("div", { style: { display: "flex", gap: 4, marginTop: 10, flexWrap: "wrap" } },
@@ -466,13 +503,13 @@ function PainelPendencias({ clientes, onBack }) {
         campo("Marca", h("select", { value: form.marca, onChange: e => setF("marca", e.target.value), style: inp }, PEND_MARCAS.map(m => h("option", { key: m, value: m }, m))), { flex: 1 }),
         campo("Responsável", h("select", { value: form.responsavel, onChange: e => setF("responsavel", e.target.value), style: inp }, PEND_RESP.map(m => h("option", { key: m, value: m }, m))), { flex: 1 })),
       campo("Descrição *", h("textarea", { rows: 2, value: form.descricao, onChange: e => setF("descricao", e.target.value),
-        placeholder: form.tipo === "pedido" ? "Ex.: 120 chapas ST 12,5 + perfis" : form.tipo === "agendamento" ? "Ex.: Apresentar Emmeti ao eng. de instalações" : form.tipo === "assistencia" ? "Ex.: Chapas com borda danificada na entrega" : "Ex.: Cadastro novo na Placo", style: inp })),
+        placeholder: form.tipo === "quantitativo" ? "Ex.: Forro e paredes do bloco B \u2013 projeto enviado para levantamento" : form.tipo === "pedido" ? "Ex.: 120 chapas ST 12,5 + perfis" : form.tipo === "agendamento" ? "Ex.: Apresentar Emmeti ao eng. de instalações" : form.tipo === "assistencia" ? "Ex.: Chapas com borda danificada na entrega" : "Ex.: Cadastro novo na Placo", style: inp })),
       h("div", { style: { display: "flex", gap: 10 } },
         campo(form.tipo === "assistencia" ? "Protocolo na fábrica" : form.tipo === "pedido" ? "Nº do pedido" : "Nº / referência", h("input", { value: form.numero, onChange: e => setF("numero", e.target.value), style: inp }), { flex: 1 }),
         form.tipo === "pedido" && campo("Valor (R$)", h("input", { value: form.valor, onChange: e => setF("valor", e.target.value), placeholder: "0,00", style: inp }), { flex: 1 })),
       h("div", { style: { display: "flex", gap: 10 } },
         campo("Etapa atual", h("select", { value: form.etapa, onChange: e => setF("etapa", Number(e.target.value)), style: inp }, t.etapas.map((e, i) => h("option", { key: i, value: i }, e))), { flex: 1 }),
-        campo(form.tipo === "agendamento" ? "Data da visita" : "Prazo", h("input", { type: "date", value: form.prazo || "", onChange: e => setF("prazo", e.target.value), style: inp }), { flex: 1 })),
+        campo(form.tipo === "agendamento" ? "Data da visita" : form.tipo === "quantitativo" && form.etapa === 0 ? "Retorno previsto" : "Prazo", h("input", { type: "date", value: form.prazo || "", onChange: e => setF("prazo", e.target.value), style: inp }), { flex: 1 })),
       campo("Observações", h("textarea", { rows: 2, value: form.obs, onChange: e => setF("obs", e.target.value), style: inp }))
     ), salvarForm, "✓ Salvar");
   }
@@ -501,7 +538,7 @@ function PainelPendencias({ clientes, onBack }) {
       h("div", { style: { display: "flex", gap: 8 } },
         h("button", { onClick: () => setShowAvisos(true), style: S.printBack }, permissao === "granted" && avisosQuem !== "nenhum" ? "\uD83D\uDD14 Avisos ligados" : "\uD83D\uDD15 Ativar avisos"),
         h("button", { onClick: carregar, style: S.printBack }, "↻ Atualizar"),
-        h("button", { onClick: () => novo(["cadastro", "pedido", "agendamento", "assistencia"].includes(aba) ? aba : "pedido"), style: { ...S.printBtn, background: "#16a34a" } }, "+ Nova pendência"))),
+        h("button", { onClick: () => novo(Object.keys(PEND_TIPOS).includes(aba) ? aba : "pedido"), style: { ...S.printBtn, background: "#16a34a" } }, "+ Nova pendência"))),
     erro && h("div", { style: { background: "#fee2e2", color: "#991b1b", padding: "8px 24px", fontSize: 13, fontWeight: 600 } }, erro),
     h("div", { style: S.kpiRow },
       kpi(atrasadas.length, "Atrasadas", "prazo vencido", "#dc2626", () => setAba("urgente")),
@@ -2370,7 +2407,6 @@ Observações? (ou pule)`,
                 React.createElement("div", { style: { display: "flex", gap: 10 } },
                     React.createElement("button", { onClick: () => setShowPendencias(true), style: { padding: "9px 18px", background: "#334155", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", gap: 6 } }, "\uD83D\uDCCB Pend\u00EAncias",
                         pendAtrasadas > 0 && React.createElement("span", { style: { background: "#dc2626", color: "#fff", fontSize: 11, fontWeight: 700, borderRadius: 10, padding: "1px 7px" } }, pendAtrasadas)),
-                    React.createElement("button", { onClick: () => setDashTab(dashTab === "quantitativos" ? "followup" : "quantitativos"), style: { padding: "9px 18px", background: dashTab === "quantitativos" ? "#0f172a" : "#334155", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer" } }, "\uD83D\uDCE6 Quantitativos"),
                     React.createElement("button", { onClick: () => dashTab === "quantitativos" ? setShowNovoQuant(true) : processActionWrapped("new_proposta", "Nova Proposta", null), style: { padding: "9px 18px", background: "#1a5276", color: "#fff", border: "none", borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: "pointer" } }, dashTab === "quantitativos" ? "+ Novo Quantitativo" : "+ Nova Proposta"))),
             React.createElement("div", { style: S.kpiRow },
                 React.createElement("div", { style: { ...S.kpiCard, cursor: "pointer" }, onClick: () => setDashTab("followup") },
