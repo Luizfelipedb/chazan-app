@@ -135,7 +135,7 @@ const PEND_TIPOS = {
     prazos: [1, 7, 7, 1] }
 };
 const PEND_MARCAS = ["Placo", "Brasilit", "Quartzolit", "Isover", "Ecophon", "Salvaro", "Emmeti", "Relvaplac", "BPS Ambiental", "Outra"];
-const PEND_RESP = ["Assistente", "Chazan"];
+const PEND_RESP = ["Jaque", "Chazan"];
 
 function pendHoje() {
   const d = new Date();
@@ -180,7 +180,8 @@ async function sbLoadPendencias() {
   });
   if (!res.ok) throw new Error("Supabase error: " + res.status);
   const rows = await res.json();
-  return rows.map(r => r.data).filter(d => d && d.tipoRegistro === "pendencia");
+  return rows.map(r => r.data).filter(d => d && d.tipoRegistro === "pendencia")
+    .map(d => d.responsavel === "Assistente" ? { ...d, responsavel: "Jaque" } : d);
 }
 async function sbDeletePendencia(id) {
   const res = await fetch(SB_URL + "/rest/v1/quantitativos?id=eq." + encodeURIComponent(id), {
@@ -244,7 +245,7 @@ function PainelPendencias({ clientes, onBack }) {
 
   const novo = (tipo) => setForm({
     id: "", tipo, clienteNome: "", marca: "Placo", descricao: "", numero: "", valor: "",
-    responsavel: "Assistente", etapa: 0, prazo: pendAddDias(pendHoje(), PEND_TIPOS[tipo].prazos[0]), obs: ""
+    responsavel: "Jaque", etapa: 0, prazo: pendAddDias(pendHoje(), PEND_TIPOS[tipo].prazos[0]), obs: ""
   });
   const salvarForm = () => {
     const f = form;
