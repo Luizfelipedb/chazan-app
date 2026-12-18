@@ -122,7 +122,7 @@ function diasQuant(q) {
 // (não exige criar tabela nova). sbLoadQuantitativos filtra esses registros.
 const PEND_TIPOS = {
   cadastro: { label: "Cadastro", plural: "Cadastros", icon: "🗂️",
-    etapas: ["Solicitado", "Documentos recebidos", "Enviado à fábrica", "Aprovado"],
+    etapas: ["Solicitado", "Documentos recebidos", "Enviado à fábrica", "Resultado da fábrica"],
     prazos: [3, 1, 7] },
   pedido: { label: "Pedido", plural: "Pedidos", icon: "🧾",
     etapas: ["Recebido", "Digitado na fábrica", "Confirmado", "Faturado", "Entregue"],
@@ -143,6 +143,18 @@ const PEND_TIPOS = {
 const PEND_MARCAS = ["Placo", "Brasilit", "Quartzolit", "Isover", "Ecophon", "Salvaro", "Emmeti", "Relvaplac", "BPS Ambiental", "Sonex", "ADFORS", "Outra"];
 const PEND_RESP = ["Jaque", "Chazan"];
 
+const PEND_CAD_RESULTADOS = {
+  aprovado: { label: "Aprovado", icon: "✓", cor: "#16a34a" },
+  parcial: { label: "Aprovado parcialmente", icon: "½", cor: "#d97706" },
+  negado: { label: "Negado", icon: "✕", cor: "#dc2626" }
+};
+function pendEtapaLabel(p, i) {
+  const t = PEND_TIPOS[p.tipo] || PEND_TIPOS.cadastro;
+  if (p.tipo === "cadastro" && i === t.etapas.length - 1 && p.etapa === i) {
+    return (PEND_CAD_RESULTADOS[p.resultado] || PEND_CAD_RESULTADOS.aprovado).label;
+  }
+  return t.etapas[i];
+}
 function pendHoje() {
   const d = new Date();
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
@@ -417,6 +429,19 @@ function PainelPendencias({ clientes, onBack }) {
   };
   const comHist = (p, texto) => ({ ...p, historico: [...(p.historico || []), { data: new Date().toISOString(), texto }] });
 
+  const resolverCadastro = (p, res) => {
+    const t = PEND_TIPOS.cadastro;
+    const r = PEND_CAD_RESULTADOS[res];
+    let motivo = "";
+    if (res !== "aprovado") {
+      const m = prompt(res === "negado" ? "Motivo da negativa (opcional):" : "O que foi aprovado e o que ficou de fora? (opcional)");
+      if (m === null) return;
+      motivo = m.trim();
+    }
+    const up = { ...p, etapa: t.etapas.length - 1, resultado: res, concluidoEm: new Date().toISOString() };
+    if (motivo) up.obs = (p.obs ? p.obs + " · " : "") + r.label + ": " + motivo;
+    gravar(comHist(up, "Resultado: " + r.label + (motivo ? " – " + motivo : "")));
+  };
   const avancar = (p) => {
     const t = PEND_TIPOS[p.tipo];
     const nova = Math.min(p.etapa + 1, t.etapas.length - 1);
@@ -463,6 +488,10 @@ function PainelPendencias({ clientes, onBack }) {
       if (antigo && antigo.etapa !== item.etapa) item = comHist(item, "Etapa: " + t.etapas[item.etapa]);
       else item = comHist(item, "Editada");
     }
+    if (item.tipo === "cadastro") {
+      if (pendConcluida(item)) item.resultado = item.resultado || "aprovado";
+      else delete item.resultado;
+    }
     if (pendConcluida(item) && !item.concluidoEm) item.concluidoEm = new Date().toISOString();
     if (!pendConcluida(item)) delete item.concluidoEm;
     gravar(item);
@@ -506,8 +535,10 @@ function PainelPendencias({ clientes, onBack }) {
     const t = PEND_TIPOS[p.tipo] || PEND_TIPOS.cadastro;
     const st = pendStatus(p);
     const d = pendDias(p);
-    const c = cor[st];
-    const txtPrazo = st === "concluida" ? "✅ Concluída " + pendFmtData((p.concluidoEm || "").slice(0, 10))
+    const resCad = p.tipo === "cadastro" && st === "concluida" ? (PEND_CAD_RESULTADOS[p.resultado] || PEND_CAD_RESULTADOS.aprovado) : null;
+    const c = resCad ? resCad.cor : cor[st];
+    const txtPrazo = resCad ? resCad.icon + " " + resCad.label + " " + pendFmtData((p.concluidoEm || "").slice(0, 10))
+      : st === "concluida" ? "✅ Concluída " + pendFmtData((p.concluidoEm || "").slice(0, 10))
       : st === "atrasado" ? Math.abs(d) + "D ATRASADO" : st === "hoje" ? "vence hoje" : "em " + d + (d === 1 ? " dia" : " dias");
     const hist = (p.historico || []).slice().reverse();
     const aberto = histAberto[p.id];
@@ -531,12 +562,15 @@ function PainelPendencias({ clientes, onBack }) {
         t.etapas.map((e, i) => h("span", { key: i, style: {
           fontSize: 11, padding: "3px 8px", borderRadius: 10, fontWeight: i === p.etapa ? 700 : 500,
           background: i < p.etapa ? "#dcfce7" : i === p.etapa ? c : "#f1f5f9",
-          color: i < p.etapa ? "#166534" : i === p.etapa ? "#fff" : "#94a3b8" } }, (i < p.etapa ? "✓ " : "") + e))),
+          color: i < p.etapa ? "#166534" : i === p.etapa ? "#fff" : "#94a3b8" } }, (i < p.etapa ? "✓ " : "") + pendEtapaLabel(p, i)))),
       aberto && hist.length > 0 && h("div", { style: { marginTop: 10, padding: "8px 10px", background: "#f8fafc", borderRadius: 8, maxHeight: 160, overflowY: "auto" } },
         hist.map((x, i) => h("div", { key: i, style: { fontSize: 12, color: "#475569", padding: "2px 0" } },
           h("span", { style: { color: "#94a3b8" } }, new Date(x.data).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) + "  "), x.texto))),
       h("div", { style: S.propCardBtns },
-        st !== "concluida" && h("button", { style: S.propBtnGreen, onClick: () => avancar(p) }, "→ " + t.etapas[p.etapa + 1]),
+        st !== "concluida" && p.tipo === "cadastro" && p.etapa === t.etapas.length - 2
+          ? Object.keys(PEND_CAD_RESULTADOS).map(k => h("button", { key: k, onClick: () => resolverCadastro(p, k),
+              style: { ...S.propBtnGreen, background: PEND_CAD_RESULTADOS[k].cor } }, PEND_CAD_RESULTADOS[k].icon + " " + PEND_CAD_RESULTADOS[k].label))
+          : st !== "concluida" && h("button", { style: S.propBtnGreen, onClick: () => avancar(p) }, "→ " + t.etapas[p.etapa + 1]),
         h("button", { style: S.propBtnGhost, onClick: () => setForm({ valor: "", numero: "", obs: "", ...p }) }, "✎ Editar"),
         h("button", { style: S.propBtnGhost, onClick: () => { setNotaId(p.id); setNotaTexto(""); } }, "📝 Nota"),
         h("button", { style: { ...S.propBtnGhost, flex: "none", padding: "7px 10px" }, onClick: () => setHistAberto(o => ({ ...o, [p.id]: !o[p.id] })) }, "🕒 " + hist.length),
@@ -576,6 +610,8 @@ function PainelPendencias({ clientes, onBack }) {
         ["pedido", "proposta"].includes(form.tipo) && campo("Valor (R$)", h("input", { value: form.valor, onChange: e => setF("valor", e.target.value), placeholder: "0,00", style: inp }), { flex: 1 })),
       h("div", { style: { display: "flex", gap: 10 } },
         campo("Etapa atual", h("select", { value: form.etapa, onChange: e => setF("etapa", Number(e.target.value)), style: inp }, t.etapas.map((e, i) => h("option", { key: i, value: i }, e))), { flex: 1 }),
+        form.tipo === "cadastro" && form.etapa === t.etapas.length - 1 && campo("Resultado", h("select", { value: form.resultado || "aprovado", onChange: e => setF("resultado", e.target.value), style: inp },
+          Object.keys(PEND_CAD_RESULTADOS).map(k => h("option", { key: k, value: k }, PEND_CAD_RESULTADOS[k].label))), { flex: 1 }),
         campo(form.tipo === "agendamento" ? "Data da visita" : form.tipo === "quantitativo" && form.etapa === 0 ? "Retorno previsto" : "Prazo", h("input", { type: "date", value: form.prazo || "", onChange: e => setF("prazo", e.target.value), style: inp }), { flex: 1 })),
       campo("Observações", h("textarea", { rows: 2, value: form.obs, onChange: e => setF("obs", e.target.value), style: inp }))
     ), salvarForm, "✓ Salvar");
